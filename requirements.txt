@@ -2,3 +2,12 @@ kafka-python
 pyspark==4.2.1
 vaderSentiment
 mlx-lm==0.31.3; sys_platform == "darwin" and platform_machine == "arm64"
+# PostgreSQL storage
+psycopg2-binary
+# Trustpilot scraper
+requests
+beautifulsoup4
+# Dashboard
+streamlit>=1.46
+pandas
+sqlalchemy>=2.0
