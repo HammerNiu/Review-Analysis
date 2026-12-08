@@ -1,0 +1,4 @@
+kafka-python
+pyspark==4.2.1
+vaderSentiment
+mlx-lm==0.31.3; sys_platform == "darwin" and platform_machine == "arm64"
