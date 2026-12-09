@@ -14,7 +14,7 @@ from pathlib import Path
 from kafka import KafkaProducer
 
 TOPIC = "sentiment-topic"
-DEFAULT_CSV = Path(__file__).resolve().parents[1] / "data" / "sentiment140_sample.csv"
+DEFAULT_CSV = Path(__file__).resolve().parents[1] / "data" / "test.csv"
 
 
 def main():
@@ -27,7 +27,7 @@ def main():
         rows = list(csv.DictReader(f))
 
     producer = KafkaProducer(
-        bootstrap_servers="localhost:9092",
+        bootstrap_servers="127.0.0.1:9092",
         value_serializer=lambda v: json.dumps(v).encode("utf-8"),
     )
 
