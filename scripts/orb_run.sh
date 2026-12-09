@@ -5,9 +5,8 @@
 #
 # It copies the project to ~/review-analysis, installs Java, PostgreSQL, Kafka
 # (KRaft mode, no Zookeeper) and the Python packages on first run, then starts
-# the dashboard and the Spark consumer, streams the data, and prints the scores.
-# Qwen runs on the Mac (scripts/start_qwen_mac.sh) and is reached over
-# host.orb.internal. Stop everything with scripts/orb_stop.sh.
+# the dashboard and the Spark consumer (MLlib model), streams the test set, and
+# prints the scores. Stop everything with scripts/orb_stop.sh.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"          # project folder on the Mac
@@ -16,9 +15,8 @@ TOOLS="$DEST/.tools"
 KAFKA_VER=3.9.2
 KAFKA="$TOOLS/kafka_2.13-$KAFKA_VER"
 LOGS="$SRC/logs"                                 # on the Mac, so they are easy to read
-export QWEN_URL="${QWEN_URL:-http://host.orb.internal:8080/v1/chat/completions}"
 export PYTHONUNBUFFERED=1   # so log lines reach the log files right away
-export PG_DSN="host=localhost port=5432 dbname=reviews user=reviews password=reviews"
+export PG_DSN="host=127.0.0.1 port=5432 dbname=reviews user=reviews password=reviews"
 
 step() { echo; echo "==== $*"; }
 mkdir -p "$LOGS"
@@ -31,7 +29,7 @@ if [[ "$(uname -s)" != "Linux" ]]; then
 fi
 
 # ---------- 1. system packages ----------
-step "1/8 System packages (Java 17, PostgreSQL, Python venv)"
+step "1/7 System packages (Java 17, PostgreSQL, Python venv)"
 need=()
 command -v java >/dev/null || need+=(openjdk-17-jdk-headless)
 command -v psql >/dev/null || need+=(postgresql)
@@ -45,7 +43,7 @@ fi
 java -version 2>&1 | head -1
 
 # ---------- 2. project copy ----------
-step "2/8 Copy project to $DEST"
+step "2/7 Copy project to $DEST"
 mkdir -p "$DEST"
 rsync -a --delete \
   --exclude '.venv*' --exclude '.tools' --exclude '.cache' --exclude '.kafka-data' \
@@ -54,32 +52,32 @@ rsync -a --delete \
 cd "$DEST"
 
 # ---------- 3. python packages ----------
-step "3/8 Python packages"
+step "3/7 Python packages"
 if [[ ! -x .venv/bin/python ]]; then python3 -m venv .venv; fi
 .venv/bin/pip install -q --upgrade pip
-.venv/bin/pip install -q -r requirements.txt   # mlx-lm is skipped on Linux
+.venv/bin/pip install -q -r requirements.txt
 .venv/bin/python -c "import pyspark; print('pyspark', pyspark.__version__)"
 
 # ---------- 4. PostgreSQL ----------
-step "4/8 PostgreSQL"
+step "4/7 PostgreSQL"
 sudo systemctl start postgresql 2>/dev/null || sudo service postgresql start
 for i in $(seq 1 20); do sudo -u postgres psql -qtAc "select 1" >/dev/null 2>&1 && break; sleep 1; done
 sudo -u postgres psql -qtAc "select 1 from pg_roles where rolname='reviews'" | grep -q 1 \
   || sudo -u postgres psql -qc "create role reviews login password 'reviews'"
 sudo -u postgres psql -qtAc "select 1 from pg_database where datname='reviews'" | grep -q 1 \
   || sudo -u postgres psql -qc "create database reviews owner reviews"
-PGPASSWORD=reviews PGOPTIONS="-c client_min_messages=warning" psql -h localhost -U reviews -d reviews -q -f db/init.sql
+PGPASSWORD=reviews PGOPTIONS="-c client_min_messages=warning" psql -h 127.0.0.1 -U reviews -d reviews -q -f db/init.sql
 echo "predictions table ready"
 
 # ---------- 5. Kafka ----------
-step "5/8 Kafka $KAFKA_VER (KRaft)"
+step "5/7 Kafka $KAFKA_VER (KRaft)"
 mkdir -p "$TOOLS"
 if [[ ! -d "$KAFKA" ]]; then
   tgz="$TOOLS/kafka.tgz"
   # dlcdn is Apache's fast CDN; archive.apache.org keeps every release but is heavily throttled.
   echo "downloading Kafka (about 117 MB)..."
   # The progress bar goes to the terminal only, not into the log file.
-  if [[ -w /dev/tty ]]; then bar=/dev/tty; else bar=/dev/null; fi
+  if { : >/dev/tty; } 2>/dev/null; then bar=/dev/tty; else bar=/dev/null; fi
   curl -fL --progress-bar --retry 3 --connect-timeout 15 -o "$tgz" \
       "https://dlcdn.apache.org/kafka/$KAFKA_VER/kafka_2.13-$KAFKA_VER.tgz" 2>"$bar" \
     || curl -fL --progress-bar --retry 3 --connect-timeout 15 -o "$tgz" \
@@ -87,47 +85,26 @@ if [[ ! -d "$KAFKA" ]]; then
   tar -xzf "$tgz" -C "$TOOLS" && rm "$tgz"
 fi
 CFG="$TOOLS/server.properties"
-sed "s#^log.dirs=.*#log.dirs=$DEST/.kafka-data#" "$KAFKA/config/kraft/server.properties" > "$CFG"
+# Advertise 127.0.0.1 (as docker-compose.yml does): "localhost" may resolve to IPv6 ::1.
+sed -e "s#^log.dirs=.*#log.dirs=$DEST/.kafka-data#" \
+    -e "s#^advertised.listeners=.*#advertised.listeners=PLAINTEXT://127.0.0.1:9092,CONTROLLER://127.0.0.1:9093#" \
+    "$KAFKA/config/kraft/server.properties" > "$CFG"
 if [[ ! -f "$DEST/.kafka-data/meta.properties" ]]; then
   "$KAFKA/bin/kafka-storage.sh" format -t "$("$KAFKA/bin/kafka-storage.sh" random-uuid)" -c "$CFG" >/dev/null
 fi
-if ! "$KAFKA/bin/kafka-topics.sh" --bootstrap-server localhost:9092 --list >/dev/null 2>&1; then
+if ! "$KAFKA/bin/kafka-topics.sh" --bootstrap-server 127.0.0.1:9092 --list >/dev/null 2>&1; then
   KAFKA_HEAP_OPTS="-Xmx512M -Xms256M" "$KAFKA/bin/kafka-server-start.sh" -daemon "$CFG"
   for i in $(seq 1 30); do
-    "$KAFKA/bin/kafka-topics.sh" --bootstrap-server localhost:9092 --list >/dev/null 2>&1 && break
+    "$KAFKA/bin/kafka-topics.sh" --bootstrap-server 127.0.0.1:9092 --list >/dev/null 2>&1 && break
     sleep 2
   done
 fi
-"$KAFKA/bin/kafka-topics.sh" --bootstrap-server localhost:9092 --create --if-not-exists \
+"$KAFKA/bin/kafka-topics.sh" --bootstrap-server 127.0.0.1:9092 --create --if-not-exists \
   --topic sentiment-topic --partitions 1 --replication-factor 1
 echo "topic ready"
 
-# ---------- 6. Qwen on the Mac ----------
-step "6/8 Qwen server on the Mac ($QWEN_URL)"
-if curl -s -m 30 "$QWEN_URL" -H 'Content-Type: application/json' \
-     -d '{"messages":[{"role":"user","content":"Reply with one word: positive, negative or neutral. I love this coffee."}],"max_tokens":5,"temperature":0}' \
-     | grep -qi positive; then
-  echo "Qwen OK"
-else
-  echo "WARNING: Qwen is not reachable. On the Mac, run: bash scripts/start_qwen_mac.sh"
-  echo "         If it is running and this still fails, restart it with QWEN_HOST=0.0.0.0."
-  echo "         Continuing: qwen_label will be empty."
-fi
-
-# ---------- 7. data, dashboard, consumer ----------
-step "7/8 Trustpilot data, dashboard and Spark consumer"
-if [[ ! -s data/trustpilot_reviews.csv ]]; then
-  # Live scraping (src/scraper.py) gets HTTP 403 from Trustpilot's bot protection,
-  # so the default is the public Trustpilot dataset on Hugging Face.
-  # Set SCRAPE=1 to try live scraping first.
-  if [[ "${SCRAPE:-0}" == 1 ]]; then
-    .venv/bin/python src/scraper.py --pages 2 --balance 30 || echo "scraping failed, using the dataset"
-  fi
-  [[ -s data/trustpilot_reviews.csv ]] || .venv/bin/python src/fetch_reviews.py \
-    || echo "WARNING: could not get review data; streaming tweets only."
-  [[ -s data/trustpilot_reviews.csv ]] && cp data/trustpilot_reviews.csv "$SRC/data/" || true
-fi
-
+# ---------- 6. dashboard, consumer ----------
+step "6/7 Dashboard and Spark consumer"
 pkill -f "streamlit run src/dashboard.py" 2>/dev/null || true
 pkill -f "src/consumer.py" 2>/dev/null || true
 sleep 1
@@ -136,34 +113,29 @@ nohup .venv/bin/streamlit run src/dashboard.py --server.headless true --server.p
 nohup .venv/bin/python src/consumer.py > "$LOGS/consumer.log" 2>&1 &
 echo "waiting for the consumer (the first run downloads the Spark-Kafka connector)..."
 for _ in $(seq 1 150); do
-  grep -q "listening on Kafka topic" "$LOGS/consumer.log" && break
+  grep -q "Listening on Kafka topic" "$LOGS/consumer.log" && break
   if ! pgrep -f "src/consumer.py" >/dev/null; then
     echo "ERROR: the consumer exited. Last lines of logs/consumer.log:"; tail -20 "$LOGS/consumer.log"; exit 1
   fi
   sleep 2
 done
-if grep "listening on Kafka topic" "$LOGS/consumer.log"; then
+if grep "Listening on Kafka topic" "$LOGS/consumer.log"; then
   sleep 3
 else
   echo "Consumer is still starting; waiting 20 s more before streaming."
   sleep 20
 fi
 
-# ---------- 8. stream and score ----------
-step "8/8 Streaming data"
+# ---------- 7. stream and score ----------
+step "7/7 Streaming the test set"
 START=$(date -u +"%Y-%m-%d %H:%M:%S+00")
-expected=0
-.venv/bin/python src/producer.py --delay 0.1 > "$LOGS/producer.log" 2>&1
-expected=$((expected + $(($(wc -l < data/sentiment140_sample.csv) - 1))))
-if [[ -s data/trustpilot_reviews.csv ]]; then
-  .venv/bin/python src/producer.py --csv data/trustpilot_reviews.csv --delay 0.1 >> "$LOGS/producer.log" 2>&1
-  expected=$((expected + $(.venv/bin/python -c "import csv;print(sum(1 for _ in csv.DictReader(open('data/trustpilot_reviews.csv'))))")))
-fi
+.venv/bin/python src/producer.py --delay "${DELAY:-0.05}" > "$LOGS/producer.log" 2>&1
+expected=$(($(.venv/bin/python -c "import csv;print(sum(1 for _ in csv.DictReader(open('data/test.csv'))))")))
 echo "sent $expected messages; open http://localhost:8501 to watch"
 command -v mac >/dev/null && mac open http://localhost:8501 || true
 
 for _ in $(seq 1 300); do
-  n=$(PGPASSWORD=reviews psql -h localhost -U reviews -d reviews -tAc \
+  n=$(PGPASSWORD=reviews psql -h 127.0.0.1 -U reviews -d reviews -tAc \
       "select count(*) from predictions where created_at >= '$START'")
   printf "\r  processed %s / %s" "$n" "$expected"
   [[ "$n" -ge "$expected" ]] && break
@@ -173,11 +145,8 @@ echo
 
 mkdir -p "$SRC/results"
 cp results/predictions.csv "$SRC/results/predictions.csv"
-.venv/bin/python src/evaluate.py --source sentiment140 | tee "$LOGS/evaluate.txt"
-if [[ -s data/trustpilot_reviews.csv ]]; then
-  .venv/bin/python src/evaluate.py --source trustpilot | tee -a "$LOGS/evaluate.txt"
-fi
+.venv/bin/python src/evaluate.py | tee "$LOGS/evaluate.txt"
 
 echo
 echo "Done. Dashboard: http://localhost:8501 (consumer and dashboard keep running)."
-echo "Stop everything with: bash $SRC/scripts/orb_stop.sh"
+echo "Stop everything with: orb bash scripts/orb_stop.sh"

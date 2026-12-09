@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.IndexToString","timestamp":1796787739459,"sparkVersion":"4.2.1","uid":"IndexToString_58caf73ea3a5","paramMap":{"inputCol":"prediction","labels":["positive","negative","neutral"],"outputCol":"mllib_label"},"defaultParamMap":{"outputCol":"IndexToString_58caf73ea3a5__output"}}

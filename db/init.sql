@@ -2,16 +2,22 @@
 CREATE TABLE IF NOT EXISTS predictions (
     id           BIGSERIAL PRIMARY KEY,
     run_id       VARCHAR(40)  NOT NULL,          -- one consumer run
-    source       VARCHAR(20)  NOT NULL,          -- 'sentiment140' or 'trustpilot'
-    brand        TEXT,                           -- Trustpilot company domain
-    stars        SMALLINT,                       -- Trustpilot star rating (1-5)
-    true_label   VARCHAR(10),                    -- human label, or label derived from stars
-    vader_label  VARCHAR(10),
+    batch_id     BIGINT,                         -- Spark micro-batch
+    source       VARCHAR(20)  NOT NULL,          -- e.g. 'sentiment140'
+    brand        TEXT,                           -- optional, for review data
+    stars        SMALLINT,                       -- optional, for review data
+    true_label   VARCHAR(10),                    -- human label
+    mllib_label  VARCHAR(10),                    -- MLlib model (the pipeline's prediction)
+    vader_label  VARCHAR(10),                    -- VADER baseline, for comparison
     vader_score  DOUBLE PRECISION,
-    qwen_label   VARCHAR(10),                    -- NULL if the Qwen server was down
     text         TEXT         NOT NULL,
     created_at   TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
 CREATE INDEX IF NOT EXISTS predictions_run_idx    ON predictions (run_id, id);
 CREATE INDEX IF NOT EXISTS predictions_source_idx ON predictions (source, brand);
+
+-- Upgrade a table created by an earlier version (VADER + Qwen columns).
+-- Safe to run repeatedly; the consumer runs this file on start-up.
+ALTER TABLE predictions ADD COLUMN IF NOT EXISTS batch_id    BIGINT;
+ALTER TABLE predictions ADD COLUMN IF NOT EXISTS mllib_label VARCHAR(10);

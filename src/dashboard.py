@@ -17,7 +17,7 @@ import db  # noqa: E402
 
 LABELS = ["positive", "negative", "neutral"]
 LABEL_COLORS = {"positive": "#2e9e5b", "negative": "#d64545", "neutral": "#9aa0a6"}
-MODELS = {"VADER": "vader_label", "Qwen3-4B": "qwen_label"}
+MODELS = {"MLlib": "mllib_label", "VADER": "vader_label"}
 
 st.set_page_config(page_title="Real-Time Review Analysis", layout="wide")
 
@@ -67,7 +67,7 @@ def fmt_f1(x):
 
 # ---------- sidebar ----------
 st.title("Real-Time Review Analysis")
-st.caption("Kafka → Spark Structured Streaming → VADER + Qwen3-4B → PostgreSQL")
+st.caption("Kafka → Spark Structured Streaming → MLlib model (VADER as baseline) → PostgreSQL")
 
 try:
     runs = query("""
@@ -87,7 +87,8 @@ with st.sidebar:
     run_labels = {r.run_id: f"{r.run_id}  ({r.n} rows)" for r in runs.itertuples()}
     run_id = st.selectbox("Consumer run", list(run_labels), format_func=run_labels.get,
                           help="The newest run is selected by default.")
-    source = st.radio("Source", ["all", "sentiment140", "trustpilot"], horizontal=True)
+    sources = query("SELECT DISTINCT source FROM predictions WHERE run_id = :run", run=run_id)
+    source = st.radio("Source", ["all"] + sorted(sources["source"]), horizontal=True)
     refresh = st.slider("Refresh every (s)", 1, 30, 3)
 
 
@@ -101,23 +102,22 @@ def live_view():
         return
 
     # ---------- KPIs ----------
-    k = st.columns(5)
+    k = st.columns(6)
     k[0].metric("Messages processed", len(df))
-    k[1].metric("VADER accuracy", fmt(accuracy(df, "vader_label")))
-    k[2].metric("Qwen accuracy", fmt(accuracy(df, "qwen_label")))
-    k[3].metric("VADER macro-F1", fmt_f1(macro_f1(df, "vader_label")))
-    k[4].metric("Qwen macro-F1", fmt_f1(macro_f1(df, "qwen_label")))
-    missing = df["qwen_label"].isna().sum()
-    if missing:
-        st.warning(f"{missing} rows have no Qwen label (server down?); they count as wrong.")
+    k[1].metric("MLlib accuracy", fmt(accuracy(df, "mllib_label")))
+    k[2].metric("VADER accuracy", fmt(accuracy(df, "vader_label")))
+    k[3].metric("MLlib macro-F1", fmt_f1(macro_f1(df, "mllib_label")))
+    k[4].metric("VADER macro-F1", fmt_f1(macro_f1(df, "vader_label")))
+    k[5].metric("MLlib = VADER", fmt((df["mllib_label"] == df["vader_label"]).mean()),
+                help="Share of messages where the two models agree.")
 
     # ---------- live feed + rolling accuracy ----------
     left, right = st.columns([3, 2])
     with left:
         st.subheader("Latest messages")
         feed = df.tail(15).iloc[::-1][
-            ["text", "true_label", "vader_label", "qwen_label",
-             "source", "brand", "stars", "created_at"]].copy()
+            ["text", "true_label", "mllib_label", "vader_label",
+             "source", "created_at"]].copy()
         feed["created_at"] = pd.to_datetime(feed["created_at"]).dt.strftime("%H:%M:%S")
         st.dataframe(feed, hide_index=True, width="stretch", height=420)
     with right:
@@ -144,26 +144,40 @@ def live_view():
         c.markdown(f"**{name}**")
         c.dataframe(cm, width="stretch")
 
-    # ---------- per-brand view (Trustpilot) ----------
-    tp = df[df["source"] == "trustpilot"]
+    # ---------- per-brand view (review data with a brand column) ----------
+    tp = df[df["brand"].notna()]
     if not tp.empty:
-        st.subheader("Trustpilot: predicted sentiment by brand (Qwen)")
-        by_brand = (tp.assign(pred=tp["qwen_label"].fillna(tp["vader_label"]))
+        st.subheader("Reviews: predicted sentiment by brand (MLlib)")
+        by_brand = (tp.assign(pred=tp["mllib_label"])
                       .pivot_table(index="brand", columns="pred", values="id",
                                    aggfunc="count", fill_value=0)
                       .reindex(columns=LABELS, fill_value=0))
         st.bar_chart(by_brand, height=320, color=[LABEL_COLORS[c] for c in by_brand.columns])
 
-        st.subheader("Trustpilot: accuracy by brand")
+        st.subheader("Reviews: accuracy by brand")
         rows = []
         for brand, g in tp.groupby("brand"):
             rows.append({"brand": brand, "reviews": len(g),
                          "avg stars": round(g["stars"].mean(), 2),
-                         "VADER acc": accuracy(g, "vader_label"),
-                         "Qwen acc": accuracy(g, "qwen_label")})
-        st.dataframe(pd.DataFrame(rows).style.format({"avg stars": "{:.2f}", "VADER acc": fmt,
-                                                      "Qwen acc": fmt}),
+                         "MLlib acc": accuracy(g, "mllib_label"),
+                         "VADER acc": accuracy(g, "vader_label")})
+        st.dataframe(pd.DataFrame(rows).style.format({"avg stars": "{:.2f}", "MLlib acc": fmt,
+                                                      "VADER acc": fmt}),
                      hide_index=True, width="stretch")
+
+    # ---------- throughput ----------
+    st.subheader("Throughput")
+    t = pd.to_datetime(df["created_at"])
+    span = (t.max() - t.min()).total_seconds()
+    per_batch = df.groupby("batch_id").size()
+    c = st.columns(3)
+    c[0].metric("Micro-batches", len(per_batch))
+    c[1].metric("Avg messages / batch", f"{per_batch.mean():.1f}")
+    c[2].metric("Messages / second (end to end)", f"{len(df) / span:.1f}" if span > 0 else "—",
+                help="Limited by how fast the producer sends; the model itself is much faster.")
+    secs = ((t - t.min()).dt.total_seconds()).astype(int).value_counts().sort_index()
+    rate = pd.DataFrame({"seconds since start": secs.index, "messages": secs.values})
+    st.bar_chart(rate, x="seconds since start", y="messages", height=200)
 
     # ---------- VADER score distribution ----------
     st.subheader("VADER compound score distribution")
