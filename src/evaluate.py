@@ -1,6 +1,11 @@
 """
-Score the pipeline's output (results/predictions.csv) against the human labels:
-accuracy, per-class precision/recall/F1 and a confusion matrix for each model.
+Score the pipeline's output (results/predictions.csv) against the human labels,
+with VADER as the baseline: accuracy, per-class precision/recall/F1 and a
+confusion matrix for each.
+
+VADER is not part of the streaming pipeline. It is run here, on the same tweets,
+only for comparison: a compound score above 0.1 is positive, below -0.1 is
+negative, and anything else is neutral.
 
 Usage:
     python src/evaluate.py
@@ -11,8 +16,21 @@ import csv
 from collections import Counter
 from pathlib import Path
 
+from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+
 LABELS = ("positive", "negative", "neutral")
 DEFAULT_CSV = Path(__file__).resolve().parents[1] / "results" / "predictions.csv"
+VADER_THRESHOLD = 0.1
+
+
+def vader_labels(texts):
+    analyzer = SentimentIntensityAnalyzer()
+    labels = []
+    for text in texts:
+        c = analyzer.polarity_scores(text)["compound"]
+        labels.append("positive" if c > VADER_THRESHOLD else
+                      "negative" if c < -VADER_THRESHOLD else "neutral")
+    return labels
 
 
 def report(name, y_true, y_pred):
@@ -46,17 +64,14 @@ def main():
     parser.add_argument("--csv", type=Path, default=DEFAULT_CSV)
     args = parser.parse_args()
 
-    rows = [r for r in csv.DictReader(open(args.csv, newline="", encoding="utf-8")) if r["true_label"]]
+    with open(args.csv, newline="", encoding="utf-8") as f:
+        rows = [r for r in csv.DictReader(f) if r["true_label"]]
     if not rows:
         raise SystemExit(f"No labelled rows in {args.csv}. Run the consumer and producer first.")
     y_true = [r["true_label"] for r in rows]
 
-    missing = sum(not r["qwen_label"] for r in rows)
-    if missing:
-        print(f"WARNING: {missing} rows have no Qwen label (server down?); counted as wrong.")
-
-    report("VADER (baseline)", y_true, [r["vader_label"] for r in rows])
-    report("Qwen3-4B zero-shot", y_true, [r["qwen_label"] for r in rows])
+    report("VADER (baseline)", y_true, vader_labels(r["text"] for r in rows))
+    report("MLlib model", y_true, [r["mllib_label"] for r in rows])
 
 
 if __name__ == "__main__":
