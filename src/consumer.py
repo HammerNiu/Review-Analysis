@@ -1,7 +1,7 @@
 """
 Spark Structured Streaming consumer: reads tweets from Kafka, labels each one
-with VADER (baseline) and Qwen (zero-shot), and appends the results to
-results/predictions.csv.
+with the pretrained MLlib model in models/sentiment_lr, and appends the results
+to results/predictions.csv.
 
 Usage:
     python src/consumer.py      # start before the producer; Ctrl-C to stop
@@ -16,15 +16,19 @@ from pathlib import Path
 os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
 os.environ.setdefault("PYSPARK_DRIVER_PYTHON", sys.executable)
 
+from pyspark.ml import PipelineModel
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, from_json, udf
-from pyspark.sql.types import DoubleType, StringType, StructType
+from pyspark.sql.functions import col, from_json
+from pyspark.sql.types import StringType, StructType
 
-import models
-
+ROOT = Path(__file__).resolve().parents[1]
 TOPIC = "sentiment-topic"
-OUT_CSV = Path(__file__).resolve().parents[1] / "results" / "predictions.csv"
-COLUMNS = ["true_label", "vader_label", "vader_score", "qwen_label", "text"]
+MODEL_DIR = ROOT / "models" / "sentiment_lr"
+OUT_CSV = ROOT / "results" / "predictions.csv"
+COLUMNS = ["true_label", "mllib_label", "text"]
+
+if not MODEL_DIR.exists():
+    raise SystemExit(f"No model at {MODEL_DIR}.")
 
 spark = (
     SparkSession.builder.appName("KafkaSparkSentiment")
@@ -33,24 +37,20 @@ spark = (
     .getOrCreate()
 )
 spark.sparkContext.setLogLevel("WARN")
-spark.sparkContext.addPyFile(models.__file__)  # ship models.py to the workers
+
+sentiment_model = PipelineModel.load(str(MODEL_DIR))
 
 schema = StructType().add("text", StringType()).add("label", StringType())
 
-scored = (
+tweets = (
     spark.readStream.format("kafka")
-    .option("kafka.bootstrap.servers", "localhost:9092")
+    .option("kafka.bootstrap.servers", "127.0.0.1:9092")
     .option("subscribe", TOPIC)
     .option("startingOffsets", "latest")
     .load()
     .select(from_json(col("value").cast("string"), schema).alias("m"))
-    .select(
-        col("m.label").alias("true_label"),
-        udf(models.vader_label, StringType())(col("m.text")).alias("vader_label"),
-        udf(models.vader_score, DoubleType())(col("m.text")).alias("vader_score"),
-        udf(models.qwen_label, StringType())(col("m.text")).alias("qwen_label"),
-        col("m.text").alias("text"),
-    )
+    .select(col("m.text").alias("text"), col("m.label").alias("true_label"))
+    .where(col("text").isNotNull())  # drop malformed messages
 )
 
 # Start each run with a fresh output file.
@@ -60,17 +60,22 @@ with open(OUT_CSV, "w", newline="", encoding="utf-8") as f:
 
 
 def write_batch(batch_df, batch_id):
-    rows = batch_df.collect()  # collect once: the Qwen UDF is slow
+    # The model is applied per micro-batch, on an ordinary (static) DataFrame.
+    rows = sentiment_model.transform(batch_df).select(*COLUMNS).collect()
     if not rows:
         return
     with open(OUT_CSV, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         for r in rows:
             w.writerow([r[c] if r[c] is not None else "" for c in COLUMNS])
-            print(f"true={r['true_label'] or '-':<8} vader={r['vader_label']:<8} "
-                  f"qwen={r['qwen_label'] or '-':<8} {r['text'][:60]}")
+    for r in rows[:20]:
+        print(f"true={r['true_label'] or '-':<8} mllib={r['mllib_label']:<8} {r['text'][:60]}")
+    if len(rows) > 20:
+        print(f"... batch {batch_id}: {len(rows)} rows")
+    sys.stdout.flush()
 
 
-print(f"Listening on Kafka topic '{TOPIC}', writing to {OUT_CSV}")
-spark_query = scored.writeStream.foreachBatch(write_batch).start()
+spark_query = tweets.writeStream.foreachBatch(write_batch).start()
+# Printed once the query is running; run.py waits for this line.
+print(f"Listening on Kafka topic '{TOPIC}', writing to {OUT_CSV}", flush=True)
 spark_query.awaitTermination()
