@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.NGram","timestamp":1796787737963,"sparkVersion":"4.2.1","uid":"NGram_c95ab7992224","paramMap":{"inputCol":"chars","n":3,"outputCol":"char3"},"defaultParamMap":{"n":2,"outputCol":"NGram_c95ab7992224__output"}}

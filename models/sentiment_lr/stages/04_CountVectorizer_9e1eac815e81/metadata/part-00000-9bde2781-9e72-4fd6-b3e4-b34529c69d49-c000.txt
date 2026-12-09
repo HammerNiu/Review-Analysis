@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.CountVectorizerModel","timestamp":1796787737439,"sparkVersion":"4.2.1","uid":"CountVectorizer_9e1eac815e81","paramMap":{"inputCol":"bigrams","minDF":2.0,"outputCol":"tf_bigram"},"defaultParamMap":{"binary":false,"maxDF":9.223372036854776E18,"minDF":1.0,"minTF":1.0,"outputCol":"CountVectorizer_9e1eac815e81__output","vocabSize":262144}}

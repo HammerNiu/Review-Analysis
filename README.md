@@ -1,148 +1,106 @@
 # Real-Time Review Analysis
 
-Kafka → Spark Structured Streaming → VADER + Qwen → predictions CSV
+Kafka → Spark Structured Streaming → Spark MLlib → predictions CSV
 
- A producer streams labelled tweets into Kafka. A Spark Structured Streaming job labels each tweet with two sentiment models, a lexicon baseline (VADER) and a zero-shot LLM (Qwen3-4B-Instruct). An evaluation script then scores both models against the human labels.
+A producer streams labelled tweets into Kafka. A Spark Structured Streaming job labels each tweet with a pretrained Spark MLlib sentiment model. An evaluation script then scores the model against the human labels and compares it with a lexicon baseline (VADER).
 
 ## Architecture
 
 ```
-data/sentiment140_sample.csv
+data/test.csv
         │  src/producer.py         {"text": ..., "label": ...}
         ▼
 Kafka topic: sentiment-topic
         │  src/consumer.py         Spark Structured Streaming
         ▼
-  VADER UDF  +  Qwen UDF ──HTTP──▶ mlx_lm.server (localhost:8080)
+  MLlib model (models/sentiment_lr)
         ▼
 results/predictions.csv
         │  src/evaluate.py
         ▼
-accuracy · per-class F1 · confusion matrices
+accuracy · per-class F1 · confusion matrices, MLlib vs VADER baseline
 ```
 
 | Component | Technology |
 | --- | --- |
 | Messaging | Kafka + Zookeeper (Docker Compose) |
 | Stream processing | PySpark 4.2 Structured Streaming |
-| Baseline model | VADER |
-| LLM model | Qwen3-4B-Instruct-2507 (4-bit), served locally by MLX |
+| Sentiment model | Spark MLlib pipeline (pretrained) |
+| Baseline (evaluation only) | VADER |
 
 ## Project structure
 
 ```
 ├── docker-compose.yml        Zookeeper, Kafka, and a one-shot job that creates the topic
 ├── requirements.txt
+├── run.py                    runs the whole pipeline and the evaluation
 ├── data/
-│   └── sentiment140_sample.csv   100 labelled tweets (test set)
+│   └── test.csv              398 hand-labelled test tweets
+├── models/
+│   └── sentiment_lr/         pretrained MLlib pipeline
 ├── results/
-│   └── predictions.csv           pipeline output
+│   └── predictions.csv       pipeline output
 └── src/
     ├── producer.py   streams the test set into Kafka
-    ├── consumer.py   Spark job: Kafka → VADER + Qwen → predictions.csv
-    ├── models.py     VADER and Qwen labelling functions
-    └── evaluate.py   scores predictions.csv against the human labels
+    ├── consumer.py   Spark job: Kafka → MLlib → predictions.csv
+    ├── evaluate.py   scores predictions.csv against the human labels, with VADER as baseline
+    └── train.py      how the MLlib model was trained (reference only, not run)
 ```
 
 ## Test set
 
-`data/sentiment140_sample.csv` contains 100 tweets sampled from the hand-labelled test set of [Sentiment140](http://help.sentiment140.com/for-students) (Go, Bhayani & Huang, 2009). The sample was drawn with seed 42, in proportion to class size: 37 positive, 35 negative and 28 neutral. The columns are `label` and `text`.
+`data/test.csv` holds 398 tweets from the hand-labelled test set of [Sentiment140](http://help.sentiment140.com/for-students) (Go, Bhayani & Huang, 2009): 145 positive, 141 negative and 112 neutral. The columns are `label` and `text`.
 
 ## Models
 
-`src/models.py` defines both models, and `src/consumer.py` applies them as Spark UDFs.
-
 | Model | How it labels a tweet |
 | --- | --- |
-| VADER (baseline) | Computes a compound score in [-1, 1]. A score above 0.1 is positive, below -0.1 is negative, and anything else is neutral. |
-| Qwen3-4B-Instruct (zero-shot) | Gets a system prompt asking for exactly one word (positive, negative or neutral), at temperature 0. It is called over the OpenAI-compatible API of `mlx_lm.server`. |
+| MLlib | A saved Spark `PipelineModel`. It cleans the text (lower-case, URL and @mention placeholders, repeated letters shortened), then joins three feature groups: TF-IDF of word unigrams and bigrams, TF-IDF of character 3-grams, and the average 100-dimensional Word2Vec vector of the words. A multinomial logistic regression predicts the label. |
+| VADER (baseline) | Not part of the pipeline: `evaluate.py` runs it on the same tweets for comparison. It computes a compound score in [-1, 1]; a score above 0.1 is positive, below -0.1 is negative, and anything else is neutral. |
 
-If the Qwen server cannot be reached, `qwen_label` is left empty and the stream keeps running.
+The MLlib model was trained on 20,000 Sentiment140 training tweets labelled by Qwen3.6-35B-A3B, and its Word2Vec vectors were pretrained on all 1.6 million Sentiment140 training tweets. Training is not part of the pipeline; `src/train.py` is the training script, included for reference. It cannot run here as is, because the training data and the Word2Vec model are not included. The whole pipeline, cleaning and Word2Vec included, is stored in `models/sentiment_lr`, so the consumer feeds it raw tweet text. It labels 100,000 tweets in about 4 seconds on an Apple M2.
 
 ## Requirements
 
 - Docker Desktop
 - Python 3.10
 - Java 17 or newer (needed by Spark 4)
-- A Mac with Apple Silicon (M1 or newer) for the Qwen model, because MLX only runs there
 
 ## Running the pipeline
 
-Run each long-running step in its own terminal, with the virtual environment activated.
-
-**1. Install the dependencies**
+Start Docker Desktop, then:
 
 ```bash
-python3.10 -m venv .venv
-source .venv/bin/activate
+python3.10 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+python run.py
 ```
 
-**2. Start Kafka**
+`run.py` starts Kafka, starts the Spark consumer and waits until it is listening, streams the 398 test tweets through Kafka, waits until every prediction is in `results/predictions.csv`, stops the consumer and Kafka, and prints the evaluation. A run takes about 30 seconds. Pass `--keep-kafka` to leave Kafka running afterwards.
 
-```bash
-docker compose up -d
-```
-
-The `kafka-init` container creates the `sentiment-topic` topic and exits.
-
-**3. Start the Qwen server**
-
-```bash
-mlx_lm.server --model mlx-community/Qwen3-4B-Instruct-2507-4bit --port 8080
-```
-
-The first run downloads about 2.3 GB into `~/.cache/huggingface`.
-
-**4. Start the Spark consumer**
-
-```bash
-python src/consumer.py
-```
-
-Wait for the `Listening on Kafka topic` message. The consumer reads only new messages, so it must be running before the producer starts. Each run overwrites `results/predictions.csv`.
-
-**5. Stream the test set**
-
-```bash
-python src/producer.py --delay 0.1
-```
-
-Leave out `--delay` to send one tweet per second. The consumer prints each label as it arrives. Once all 100 rows are in `results/predictions.csv`, stop the consumer with Ctrl-C.
-
-**6. Evaluate**
-
-```bash
-python src/evaluate.py
-```
-
-**7. Clean up**
-
-```bash
-docker compose down
-```
+To run the steps by hand instead, use one terminal per long-running step: `docker compose up -d`, then `python src/consumer.py` (wait for `Listening on Kafka topic`), then `python src/producer.py`, then `python src/evaluate.py`, and finally `docker compose down`.
 
 ## Results
 
-Results on the 100-tweet test set:
+Results on the 398-tweet test set:
 
 | Model | Accuracy | Macro-F1 |
 | --- | --- | --- |
-| VADER (baseline) | 76 / 100 | 0.754 |
-| Qwen3-4B-Instruct zero-shot | **81 / 100** | **0.807** |
+| VADER (baseline) | 281 / 398 (70.6%) | 0.704 |
+| MLlib | 281 / 398 (70.6%) | 0.699 |
 
 Confusion matrices, with the human label in rows and the prediction in columns:
 
 | VADER | positive | negative | neutral |
 | --- | --- | --- | --- |
-| positive | **32** | 2 | 3 |
-| negative | 6 | **21** | 8 |
-| neutral | 3 | 2 | **23** |
+| positive | **115** | 9 | 21 |
+| negative | 29 | **88** | 24 |
+| neutral | 28 | 6 | **78** |
 
-| Qwen | positive | negative | neutral |
+| MLlib | positive | negative | neutral |
 | --- | --- | --- | --- |
-| positive | **30** | 1 | 6 |
-| negative | 3 | **29** | 3 |
-| neutral | 4 | 2 | **22** |
+| positive | **108** | 24 | 13 |
+| negative | 17 | **108** | 16 |
+| neutral | 31 | 16 | **65** |
 
-Most of Qwen's gain comes from negative tweets, where its recall rises from 0.60 to 0.83. Sarcasm and slang mislead VADER's word lexicon on these tweets. Qwen takes about 0.4 s per tweet on an Apple M2, while VADER is near-instant.
+The two models reach the same accuracy but make different mistakes: 62 tweets are labelled correctly only by VADER and 62 only by MLlib. MLlib is better on negative tweets (recall 0.77 against 0.62), and VADER is better on neutral ones (recall 0.70 against 0.58).
