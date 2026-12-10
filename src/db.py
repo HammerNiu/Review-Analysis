@@ -14,12 +14,9 @@ PG_DSN = os.environ.get(
 )
 
 INSERT_SQL = """
-INSERT INTO predictions
-    (run_id, batch_id, source, brand, stars, true_label, mllib_label,
-     vader_label, vader_score, text)
-VALUES
-    (%(run_id)s, %(batch_id)s, %(source)s, %(brand)s, %(stars)s, %(true_label)s,
-     %(mllib_label)s, %(vader_label)s, %(vader_score)s, %(text)s)
+INSERT INTO reviews (run_id, batch_id, category, company, stars, sentiment, title, text)
+VALUES (%(run_id)s, %(batch_id)s, %(category)s, %(company)s, %(stars)s, %(sentiment)s,
+        %(title)s, %(text)s)
 """
 
 
@@ -29,7 +26,7 @@ def connect():
         import psycopg2
         conn = psycopg2.connect(PG_DSN, connect_timeout=3)
         conn.autocommit = True
-        with conn.cursor() as cur:  # create or upgrade the table (idempotent)
+        with conn.cursor() as cur:  # create the table if needed (idempotent)
             cur.execute(INIT_SQL.read_text())
         return conn
     except Exception as e:
@@ -37,19 +34,17 @@ def connect():
         return None
 
 
-def insert_predictions(conn, run_id, batch_id, rows):
+def insert_reviews(conn, run_id, batch_id, rows):
     params = [
         {
             "run_id": run_id,
             "batch_id": batch_id,
-            "source": r.get("source") or "sentiment140",
-            "brand": r.get("brand") or None,
+            "category": r.get("category") or None,
+            "company": r.get("company") or None,
             "stars": r.get("stars"),
-            "true_label": r.get("true_label") or None,
-            "mllib_label": r.get("mllib_label"),
-            "vader_label": r.get("vader_label"),
-            "vader_score": r.get("vader_score"),
-            "text": r.get("text"),
+            "sentiment": r["mllib_label"],
+            "title": r.get("title") or None,
+            "text": r["text"],
         }
         for r in rows
     ]

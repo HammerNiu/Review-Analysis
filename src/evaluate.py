@@ -7,6 +7,9 @@ VADER is not part of the streaming pipeline. It is run here, on the same tweets,
 only for comparison: a compound score above 0.1 is positive, below -0.1 is
 negative, and anything else is neutral.
 
+For Trustpilot reviews the reference label comes from the star rating
+(1-2 negative, 3 neutral, 4-5 positive), not from a human annotator.
+
 Usage:
     python src/evaluate.py
     python src/evaluate.py --csv some/other/predictions.csv
@@ -62,13 +65,10 @@ def report(name, y_true, y_pred):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--csv", type=Path, default=DEFAULT_CSV)
-    parser.add_argument("--source", default=None, help="only score rows from this source")
     args = parser.parse_args()
 
     with open(args.csv, newline="", encoding="utf-8") as f:
         rows = [r for r in csv.DictReader(f) if r["true_label"]]
-    if args.source:
-        rows = [r for r in rows if r.get("source", "sentiment140") == args.source]
     if not rows:
         raise SystemExit(f"No labelled rows in {args.csv}. Run the consumer and producer first.")
     y_true = [r["true_label"] for r in rows]

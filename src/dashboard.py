@@ -1,13 +1,21 @@
 """
-Live dashboard: reads the predictions table in PostgreSQL and refreshes every
-few seconds while the pipeline runs.
+Real-time review monitor: reads the reviews table in PostgreSQL, which the Spark
+consumer fills as reviews stream in, and refreshes every few seconds.
+
+It shows review volume and sentiment over a sliding time window, raises alerts
+for categories and companies whose share of negative reviews crosses a
+threshold, and lists what the negative reviews are about.
 
 Usage:
     streamlit run src/dashboard.py      # then open http://localhost:8501
 """
+import re
 import sys
+from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 from sqlalchemy import create_engine, text
@@ -15,11 +23,26 @@ from sqlalchemy import create_engine, text
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db  # noqa: E402
 
-LABELS = ["positive", "negative", "neutral"]
-LABEL_COLORS = {"positive": "#2e9e5b", "negative": "#d64545", "neutral": "#9aa0a6"}
-MODELS = {"MLlib": "mllib_label", "VADER": "vader_label"}
+SENTIMENTS = ["positive", "neutral", "negative"]
+COLORS = {"positive": "#2e9e5b", "neutral": "#9aa0a6", "negative": "#d64545"}
+WINDOWS = {"Last 1 minute": 60, "Last 5 minutes": 300, "Last 15 minutes": 900,
+           "Last hour": 3600, "Last 24 hours": 86400, "All time": None}
+BUCKETS = [5, 10, 30, 60, 300, 900, 3600]  # seconds; picked so a chart has ~30 bars
 
-st.set_page_config(page_title="Real-Time Review Analysis", layout="wide")
+STOPWORDS = set("""
+a about above after again against all also am an and any are as at be because been before
+being below between both but by can could did do does doing down during each even ever every
+few for from further get got had has have having he her here hers him his how i if in into is
+it its itself just let me more most much my myself no nor not now of off on once only or other
+our ours out over own same she should so some still such than that the their theirs them then
+there these they this those through to too under until up us very was we were what when where
+which while who whom why will with would you your yours i'm i've i'd it's don't didn't can't
+won't wasn't isn't they're there's that's we've you're one two us would've could've really
+""".split())
+
+LOCAL_TZ = datetime.now().astimezone().tzinfo  # show times in the local time zone
+
+st.set_page_config(page_title="Trustpilot Review Monitor", layout="wide")
 
 
 @st.cache_resource
@@ -36,156 +59,217 @@ def query(sql, **params):
         return pd.read_sql(text(sql), conn, params=params)
 
 
-def accuracy(df, col):
-    labelled = df[df["true_label"].notna()]
-    if labelled.empty:
-        return None
-    return (labelled[col] == labelled["true_label"]).mean()
+def neg_share(df):
+    return (df["sentiment"] == "negative").mean() if len(df) else None
 
 
-def macro_f1(df, col):
-    labelled = df[df["true_label"].notna()]
-    if labelled.empty:
-        return None
-    f1s = []
-    for c in LABELS:
-        tp = ((labelled[col] == c) & (labelled["true_label"] == c)).sum()
-        pred, true = (labelled[col] == c).sum(), (labelled["true_label"] == c).sum()
-        p = tp / pred if pred else 0.0
-        r = tp / true if true else 0.0
-        f1s.append(2 * p * r / (p + r) if p + r else 0.0)
-    return sum(f1s) / len(f1s)
+def pct(x):
+    return "—" if x is None else f"{x:.0%}"
 
 
-def fmt(x):
-    return "—" if x is None else f"{x:.1%}"
-
-
-def fmt_f1(x):
-    return "—" if x is None else f"{x:.3f}"
+def top_terms(texts, n=15):
+    counts = Counter()
+    for t in texts:
+        words = [w for w in re.findall(r"[a-z']+", t.lower())
+                 if len(w) > 2 and w not in STOPWORDS]
+        counts.update(words)
+        counts.update(f"{a} {b}" for a, b in zip(words, words[1:]))
+    return pd.DataFrame(counts.most_common(n), columns=["term", "mentions"])
 
 
 # ---------- sidebar ----------
-st.title("Real-Time Review Analysis")
-st.caption("Kafka → Spark Structured Streaming → MLlib model (VADER as baseline) → PostgreSQL")
+st.title("Trustpilot Review Monitor")
+st.caption("Live reviews → Kafka → Spark Structured Streaming + MLlib sentiment → PostgreSQL")
 
 try:
-    runs = query("""
-        SELECT run_id, min(created_at) AS started, count(*) AS n
-        FROM predictions GROUP BY run_id ORDER BY started DESC
-    """)
+    categories = query("SELECT DISTINCT category FROM reviews WHERE category IS NOT NULL "
+                       "ORDER BY category")["category"].tolist()
 except Exception as e:
     st.error(f"Cannot reach PostgreSQL ({e}). Is `docker compose up -d` running?")
     st.stop()
 
-if runs.empty:
-    st.info("No predictions yet. Start the consumer, then the producer.")
-    st.stop()
-
 with st.sidebar:
-    st.header("Filters")
-    run_labels = {r.run_id: f"{r.run_id}  ({r.n} rows)" for r in runs.itertuples()}
-    run_id = st.selectbox("Consumer run", list(run_labels), format_func=run_labels.get,
-                          help="The newest run is selected by default.")
-    sources = query("SELECT DISTINCT source FROM predictions WHERE run_id = :run", run=run_id)
-    source = st.radio("Source", ["all"] + sorted(sources["source"]), horizontal=True)
+    st.header("Monitor")
+    window_name = st.selectbox("Time window", list(WINDOWS), index=1)
+    picked = st.multiselect("Categories", categories, placeholder="All categories")
+    company_q = st.text_input("Company contains", placeholder="e.g. tui")
+    st.header("Alerts")
+    threshold = st.slider("Negative share alert at", 10, 90, 50, step=5, format="%d%%") / 100
+    min_reviews = st.number_input("Minimum reviews before alerting", 1, 500, 20)
     refresh = st.slider("Refresh every (s)", 1, 30, 3)
+
+window = WINDOWS[window_name]
+
+
+def load():
+    """Reviews in the current window and, for the deltas, the window before it."""
+    where, params = ["TRUE"], {}
+    if window:
+        where.append("created_at >= now() - make_interval(secs => :span)")
+        params["span"] = 2 * window
+    if picked:
+        where.append("category = ANY(:cats)")
+        params["cats"] = picked
+    if company_q:
+        where.append("company ILIKE :comp")
+        params["comp"] = f"%{company_q}%"
+    df = query(f"SELECT *, now() AS db_now FROM reviews WHERE {' AND '.join(where)} "
+               "ORDER BY created_at", **params)
+    if df.empty:
+        return df, df, None
+    now = df["db_now"].iloc[0]
+    df["created_at"] = pd.to_datetime(df["created_at"]).dt.tz_convert(LOCAL_TZ).dt.tz_localize(None)
+    now = pd.Timestamp(now).tz_convert(LOCAL_TZ).tz_localize(None)
+    if not window:
+        return df, df.iloc[0:0], now
+    cut = now - pd.Timedelta(seconds=window)
+    return df[df["created_at"] >= cut], df[df["created_at"] < cut], now
+
+
+def group_stats(df, by):
+    g = df.groupby(by).agg(reviews=("id", "size"),
+                           negative=("sentiment", lambda s: (s == "negative").sum()),
+                           avg_stars=("stars", "mean"))
+    g["negative_share"] = g["negative"] / g["reviews"]
+    return g.reset_index()
 
 
 @st.fragment(run_every=refresh)
 def live_view():
-    df = query("SELECT * FROM predictions WHERE run_id = :run ORDER BY id", run=run_id)
-    if source != "all":
-        df = df[df["source"] == source]
-    if df.empty:
-        st.info("No rows for this filter yet.")
+    cur, prev, now = load()
+    if cur.empty:
+        st.info(f"No reviews in this window ({window_name.lower()}). "
+                "Start the stream with `python run.py`, or pick a longer window.")
         return
 
     # ---------- KPIs ----------
-    k = st.columns(6)
-    k[0].metric("Messages processed", len(df))
-    k[1].metric("MLlib accuracy", fmt(accuracy(df, "mllib_label")))
-    k[2].metric("VADER accuracy", fmt(accuracy(df, "vader_label")))
-    k[3].metric("MLlib macro-F1", fmt_f1(macro_f1(df, "mllib_label")))
-    k[4].metric("VADER macro-F1", fmt_f1(macro_f1(df, "vader_label")))
-    k[5].metric("MLlib = VADER", fmt((df["mllib_label"] == df["vader_label"]).mean()),
-                help="Share of messages where the two models agree.")
+    k = st.columns(5)
+    k[0].metric("Reviews", f"{len(cur):,}",
+                delta=f"{len(cur) - len(prev):+,}" if window else None,
+                help="In the selected window; the change is against the window before it.")
+    last_min = (cur["created_at"] >= now - pd.Timedelta(seconds=60)).sum()
+    k[1].metric("Reviews / minute", f"{last_min:,}", help="Reviews in the last 60 seconds.")
+    ns, ns_prev = neg_share(cur), neg_share(prev)
+    k[2].metric("Negative share", pct(ns),
+                delta=f"{(ns - ns_prev) * 100:+.1f} pts" if ns_prev is not None else None,
+                delta_color="inverse")
+    stars, stars_prev = cur["stars"].mean(), prev["stars"].mean() if len(prev) else None
+    k[3].metric("Average stars", f"{stars:.2f} ★" if pd.notna(stars) else "—",
+                delta=f"{stars - stars_prev:+.2f}" if stars_prev is not None
+                and pd.notna(stars_prev) else None)
 
-    # ---------- live feed + rolling accuracy ----------
-    left, right = st.columns([3, 2])
+    cats = group_stats(cur, "category")
+    comps = group_stats(cur, ["company", "category"])
+    alert_cats = cats[(cats["reviews"] >= min_reviews) & (cats["negative_share"] >= threshold)]
+    alert_comps = comps[(comps["reviews"] >= min_reviews) & (comps["negative_share"] >= threshold)]
+    k[4].metric("Active alerts", len(alert_cats) + len(alert_comps))
+
+    # ---------- alerts ----------
+    if len(alert_cats) or len(alert_comps):
+        with st.container(border=True):
+            st.markdown(f"**Alerts**: negative share ≥ {threshold:.0%} "
+                        f"with at least {min_reviews} reviews in the window")
+            for r in alert_cats.sort_values("negative_share", ascending=False).itertuples():
+                st.error(f"Category **{r.category}**: {r.negative_share:.0%} negative "
+                         f"({r.negative} of {r.reviews} reviews, {r.avg_stars:.1f} ★ average)")
+            for r in (alert_comps.sort_values(["negative_share", "reviews"], ascending=False)
+                      .head(10).itertuples()):
+                st.warning(f"Company **{r.company}** ({r.category}): {r.negative_share:.0%} "
+                           f"negative ({r.negative} of {r.reviews} reviews)")
+    else:
+        st.success(f"No alerts: no category or company with at least {min_reviews} reviews "
+                   f"is at or above {threshold:.0%} negative.")
+
+    # ---------- trends ----------
+    total = (cur["created_at"].max() - cur["created_at"].min()).total_seconds()
+    bucket = next((b for b in BUCKETS if total / b <= 40), BUCKETS[-1])
+    t = cur.assign(time=cur["created_at"].dt.floor(f"{bucket}s"))
+    vol = t.groupby(["time", "sentiment"]).size().reset_index(name="reviews")
+    share = t.groupby("time")["sentiment"].apply(lambda s: (s == "negative").mean()) \
+             .reset_index(name="negative_share")
+
+    left, right = st.columns(2)
     with left:
-        st.subheader("Latest messages")
-        feed = df.tail(15).iloc[::-1][
-            ["text", "true_label", "mllib_label", "vader_label",
-             "source", "created_at"]].copy()
-        feed["created_at"] = pd.to_datetime(feed["created_at"]).dt.strftime("%H:%M:%S")
-        st.dataframe(feed, hide_index=True, width="stretch", height=420)
+        st.subheader("Review volume by sentiment")
+        st.caption(f"Reviews per {bucket} s" if bucket < 60 else f"Reviews per {bucket // 60} min")
+        chart = alt.Chart(vol).mark_bar().encode(
+            x=alt.X("time:T", title=None),
+            y=alt.Y("reviews:Q", title="reviews"),
+            color=alt.Color("sentiment:N", scale=alt.Scale(domain=SENTIMENTS,
+                            range=[COLORS[s] for s in SENTIMENTS]), legend=alt.Legend(orient="top")),
+            order=alt.Order("sentiment:N"),
+            tooltip=["time:T", "sentiment:N", "reviews:Q"],
+        )
+        st.altair_chart(chart.properties(height=280), width="stretch")
     with right:
-        st.subheader("Cumulative accuracy")
-        labelled = df[df["true_label"].notna()].reset_index(drop=True)
-        if not labelled.empty:
-            curve = pd.DataFrame({
-                name: (labelled[c] == labelled["true_label"]).expanding().mean()
-                for name, c in MODELS.items()
-            })
-            curve.index = curve.index + 1
-            curve.index.name = "messages"
-            st.line_chart(curve, height=420)
+        st.subheader("Negative share over time")
+        st.caption(f"Dashed line: alert threshold ({threshold:.0%})")
+        line = alt.Chart(share).mark_line(point=True, color=COLORS["negative"]).encode(
+            x=alt.X("time:T", title=None),
+            y=alt.Y("negative_share:Q", title="negative share", axis=alt.Axis(format="%"),
+                    scale=alt.Scale(domain=[0, 1])),
+            tooltip=["time:T", alt.Tooltip("negative_share:Q", format=".0%")],
+        )
+        rule = alt.Chart(pd.DataFrame({"y": [threshold]})).mark_rule(
+            strokeDash=[6, 4], color="#555").encode(y="y:Q")
+        st.altair_chart((line + rule).properties(height=280), width="stretch")
 
-    # ---------- confusion matrices ----------
-    st.subheader("Confusion matrices (rows = true label, columns = prediction)")
-    cols = st.columns(len(MODELS))
-    labelled = df[df["true_label"].notna()]
-    for c, (name, col) in zip(cols, MODELS.items()):
-        cm = pd.crosstab(labelled["true_label"], labelled[col].fillna("none"))
-        cm = cm.reindex(index=LABELS, columns=LABELS + ["none"], fill_value=0)
-        if cm["none"].sum() == 0:
-            cm = cm.drop(columns="none")
-        c.markdown(f"**{name}**")
-        c.dataframe(cm, width="stretch")
+    # ---------- categories and companies ----------
+    pct_col = st.column_config.ProgressColumn("Negative share", format="percent",
+                                              min_value=0, max_value=1)
+    stars_col = st.column_config.NumberColumn("Avg ★", format="%.2f")
+    left, right = st.columns(2)
+    with left:
+        st.subheader("Categories")
+        st.dataframe(cats.sort_values("negative_share", ascending=False),
+                     hide_index=True, width="stretch", height=380,
+                     column_order=["category", "reviews", "negative", "negative_share", "avg_stars"],
+                     column_config={"negative_share": pct_col, "avg_stars": stars_col,
+                                    "category": "Category", "reviews": "Reviews",
+                                    "negative": "Negative"})
+    with right:
+        st.subheader("Companies with the most negative reviews")
+        worst = comps[comps["negative"] > 0].sort_values(["negative", "negative_share"],
+                                                          ascending=False).head(15)
+        st.dataframe(worst, hide_index=True, width="stretch", height=380,
+                     column_order=["company", "category", "reviews", "negative",
+                                   "negative_share", "avg_stars"],
+                     column_config={"negative_share": pct_col, "avg_stars": stars_col,
+                                    "company": "Company", "category": "Category",
+                                    "reviews": "Reviews", "negative": "Negative"})
 
-    # ---------- per-brand view (review data with a brand column) ----------
-    tp = df[df["brand"].notna()]
-    if not tp.empty:
-        st.subheader("Reviews: predicted sentiment by brand (MLlib)")
-        by_brand = (tp.assign(pred=tp["mllib_label"])
-                      .pivot_table(index="brand", columns="pred", values="id",
-                                   aggfunc="count", fill_value=0)
-                      .reindex(columns=LABELS, fill_value=0))
-        st.bar_chart(by_brand, height=320, color=[LABEL_COLORS[c] for c in by_brand.columns])
+    # ---------- what negative reviews are about ----------
+    neg = cur[cur["sentiment"] == "negative"]
+    left, right = st.columns([2, 3])
+    with left:
+        st.subheader("What negative reviews mention")
+        terms = top_terms((neg["title"].fillna("") + " " + neg["text"]).tolist())
+        if terms.empty:
+            st.caption("No negative reviews in this window.")
+        else:
+            st.altair_chart(alt.Chart(terms).mark_bar(color=COLORS["negative"]).encode(
+                x=alt.X("mentions:Q", title="mentions"),
+                y=alt.Y("term:N", sort="-x", title=None),
+                tooltip=["term:N", "mentions:Q"],
+            ).properties(height=420), width="stretch")
+    with right:
+        st.subheader("Latest negative reviews")
+        with st.container(height=440):
+            for r in neg.sort_values("created_at", ascending=False).head(12).itertuples():
+                stars_txt = "★" * int(r.stars) + "☆" * (5 - int(r.stars)) if pd.notna(r.stars) else ""
+                st.markdown(f"**{r.company}** · {r.category} · {stars_txt} · "
+                            f"{r.created_at:%H:%M:%S}  \n"
+                            f"**{r.title or ''}**  \n{r.text[:300]}{'…' if len(r.text) > 300 else ''}")
+                st.divider()
 
-        st.subheader("Reviews: accuracy by brand")
-        rows = []
-        for brand, g in tp.groupby("brand"):
-            rows.append({"brand": brand, "reviews": len(g),
-                         "avg stars": round(g["stars"].mean(), 2),
-                         "MLlib acc": accuracy(g, "mllib_label"),
-                         "VADER acc": accuracy(g, "vader_label")})
-        st.dataframe(pd.DataFrame(rows).style.format({"avg stars": "{:.2f}", "MLlib acc": fmt,
-                                                      "VADER acc": fmt}),
-                     hide_index=True, width="stretch")
-
-    # ---------- throughput ----------
-    st.subheader("Throughput")
-    t = pd.to_datetime(df["created_at"])
-    span = (t.max() - t.min()).total_seconds()
-    per_batch = df.groupby("batch_id").size()
-    c = st.columns(3)
-    c[0].metric("Micro-batches", len(per_batch))
-    c[1].metric("Avg messages / batch", f"{per_batch.mean():.1f}")
-    c[2].metric("Messages / second (end to end)", f"{len(df) / span:.1f}" if span > 0 else "—",
-                help="Limited by how fast the producer sends; the model itself is much faster.")
-    secs = ((t - t.min()).dt.total_seconds()).astype(int).value_counts().sort_index()
-    rate = pd.DataFrame({"seconds since start": secs.index, "messages": secs.values})
-    st.bar_chart(rate, x="seconds since start", y="messages", height=200)
-
-    # ---------- VADER score distribution ----------
-    st.subheader("VADER compound score distribution")
-    counts = (pd.cut(df["vader_score"], bins=[i / 10 for i in range(-10, 11)], include_lowest=True)
-                .value_counts(sort=False))
-    hist = pd.DataFrame({"score": [round(iv.left + 0.05, 2) for iv in counts.index],
-                         "messages": counts.values})
-    st.bar_chart(hist, x="score", y="messages", height=250)
+    # ---------- live feed ----------
+    st.subheader("Live feed")
+    feed = cur.sort_values("created_at", ascending=False).head(25).copy()
+    feed["time"] = feed["created_at"].dt.strftime("%H:%M:%S")
+    st.dataframe(feed[["time", "sentiment", "stars", "company", "category", "title", "text"]],
+                 hide_index=True, width="stretch",
+                 column_config={"stars": st.column_config.NumberColumn("★", format="%d"),
+                                "text": st.column_config.TextColumn("Review", width="large")})
 
 
 live_view()
