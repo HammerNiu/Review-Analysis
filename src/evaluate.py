@@ -62,10 +62,13 @@ def report(name, y_true, y_pred):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--csv", type=Path, default=DEFAULT_CSV)
+    parser.add_argument("--source", default=None, help="only score rows from this source")
     args = parser.parse_args()
 
     with open(args.csv, newline="", encoding="utf-8") as f:
         rows = [r for r in csv.DictReader(f) if r["true_label"]]
+    if args.source:
+        rows = [r for r in rows if r.get("source", "sentiment140") == args.source]
     if not rows:
         raise SystemExit(f"No labelled rows in {args.csv}. Run the consumer and producer first.")
     y_true = [r["true_label"] for r in rows]

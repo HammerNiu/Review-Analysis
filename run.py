@@ -1,11 +1,11 @@
 """
 Run the whole pipeline with one command:
-start Kafka -> start the Spark consumer -> stream the test set -> wait for all
+start Kafka and PostgreSQL -> start the Spark consumer -> stream the test set -> wait for all
 predictions -> evaluate (MLlib vs VADER baseline) -> stop everything.
 
 Usage:
     python run.py                 # Docker Desktop must be running
-    python run.py --keep-kafka    # leave Kafka running afterwards
+    python run.py --keep-kafka    # leave Kafka and PostgreSQL running afterwards
 """
 import argparse
 import csv
@@ -51,7 +51,7 @@ def count_rows(path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--delay", type=float, default=0.01, help="seconds between tweets")
-    parser.add_argument("--keep-kafka", action="store_true", help="don't stop Kafka at the end")
+    parser.add_argument("--keep-kafka", action="store_true", help="don't stop Kafka and PostgreSQL at the end")
     args = parser.parse_args()
 
     with open(TEST_CSV, newline="", encoding="utf-8") as f:
@@ -71,7 +71,7 @@ def main():
 
         def relay():  # show the consumer's own output, without Spark's log noise
             for line in consumer.stdout:
-                if line.startswith(("true=", "...", "Listening", "Traceback")) or "Error" in line:
+                if line.startswith(("true=", "...", "Listening", "Traceback", "[postgres]")) or "Error" in line:
                     print("   " + line, end="", flush=True)
                 if line.startswith("Listening"):
                     ready.set()

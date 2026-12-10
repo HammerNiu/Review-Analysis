@@ -2,3 +2,8 @@ kafka-python
 pyspark==4.2.1
 numpy
 vaderSentiment
+# PostgreSQL storage and dashboard
+psycopg2-binary
+streamlit>=1.46
+pandas
+sqlalchemy>=2.0

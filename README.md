@@ -1,8 +1,8 @@
 # Real-Time Review Analysis
 
-Kafka → Spark Structured Streaming → Spark MLlib → predictions CSV
+Kafka → Spark Structured Streaming → Spark MLlib → PostgreSQL → Streamlit dashboard
 
-A producer streams labelled tweets into Kafka. A Spark Structured Streaming job labels each tweet with a pretrained Spark MLlib sentiment model. An evaluation script then scores the model against the human labels and compares it with a lexicon baseline (VADER).
+A producer streams labelled tweets into Kafka. A Spark Structured Streaming job labels each tweet with a pretrained Spark MLlib sentiment model and stores the results in PostgreSQL and a CSV. A Streamlit dashboard shows them live, side by side with a lexicon baseline (VADER), and an evaluation script scores both models against the human labels.
 
 ## Architecture
 
@@ -13,12 +13,10 @@ data/test.csv
 Kafka topic: sentiment-topic
         │  src/consumer.py         Spark Structured Streaming
         ▼
-  MLlib model (models/sentiment_lr)
+  MLlib model (models/sentiment_lr)   + VADER label for comparison
         ▼
-results/predictions.csv
-        │  src/evaluate.py
-        ▼
-accuracy · per-class F1 · confusion matrices, MLlib vs VADER baseline
+PostgreSQL (predictions table) ──▶ src/dashboard.py  (Streamlit, http://localhost:8501)
+results/predictions.csv        ──▶ src/evaluate.py   accuracy · per-class F1 · confusion matrices
 ```
 
 | Component | Technology |
@@ -26,14 +24,18 @@ accuracy · per-class F1 · confusion matrices, MLlib vs VADER baseline
 | Messaging | Kafka + Zookeeper (Docker Compose) |
 | Stream processing | PySpark 4.2 Structured Streaming |
 | Sentiment model | Spark MLlib pipeline (pretrained) |
-| Baseline (evaluation only) | VADER |
+| Baseline (comparison only) | VADER |
+| Storage | PostgreSQL 16 (Docker Compose) |
+| Dashboard | Streamlit |
 
 ## Project structure
 
 ```
-├── docker-compose.yml        Zookeeper, Kafka, and a one-shot job that creates the topic
+├── docker-compose.yml        Zookeeper, Kafka, PostgreSQL, and a one-shot job that creates the topic
 ├── requirements.txt
 ├── run.py                    runs the whole pipeline and the evaluation
+├── db/
+│   └── init.sql              creates (or upgrades) the predictions table
 ├── data/
 │   └── test.csv              398 hand-labelled test tweets
 ├── models/
@@ -42,7 +44,9 @@ accuracy · per-class F1 · confusion matrices, MLlib vs VADER baseline
 │   └── predictions.csv       pipeline output
 └── src/
     ├── producer.py   streams the test set into Kafka
-    ├── consumer.py   Spark job: Kafka → MLlib → predictions.csv
+    ├── consumer.py   Spark job: Kafka → MLlib → PostgreSQL + predictions.csv
+    ├── db.py         PostgreSQL connection and insert helpers
+    ├── dashboard.py  Streamlit dashboard over PostgreSQL
     ├── evaluate.py   scores predictions.csv against the human labels, with VADER as baseline
     └── train.py      how the MLlib model was trained (reference only, not run)
 ```
@@ -56,7 +60,7 @@ accuracy · per-class F1 · confusion matrices, MLlib vs VADER baseline
 | Model | How it labels a tweet |
 | --- | --- |
 | MLlib | A saved Spark `PipelineModel`. It cleans the text (lower-case, URL and @mention placeholders, repeated letters shortened), then joins three feature groups: TF-IDF of word unigrams and bigrams, TF-IDF of character 3-grams, and the average 100-dimensional Word2Vec vector of the words. A multinomial logistic regression predicts the label. |
-| VADER (baseline) | Not part of the pipeline: `evaluate.py` runs it on the same tweets for comparison. It computes a compound score in [-1, 1]; a score above 0.1 is positive, below -0.1 is negative, and anything else is neutral. |
+| VADER (baseline) | Not used for the pipeline's prediction. The consumer stores a VADER label next to each MLlib label so the dashboard can compare them live, and `evaluate.py` runs it on the same tweets. It computes a compound score in [-1, 1]; a score above 0.1 is positive, below -0.1 is negative, and anything else is neutral. |
 
 The MLlib model was trained on 20,000 Sentiment140 training tweets labelled by Qwen3.6-35B-A3B, and its Word2Vec vectors were pretrained on all 1.6 million Sentiment140 training tweets. Training is not part of the pipeline; `src/train.py` is the training script, included for reference. It cannot run here as is, because the training data and the Word2Vec model are not included. The whole pipeline, cleaning and Word2Vec included, is stored in `models/sentiment_lr`, so the consumer feeds it raw tweet text. It labels 100,000 tweets in about 4 seconds on an Apple M2.
 
@@ -76,9 +80,24 @@ pip install -r requirements.txt
 python run.py
 ```
 
-`run.py` starts Kafka, starts the Spark consumer and waits until it is listening, streams the 398 test tweets through Kafka, waits until every prediction is in `results/predictions.csv`, stops the consumer and Kafka, and prints the evaluation. A run takes about 30 seconds. Pass `--keep-kafka` to leave Kafka running afterwards.
+`run.py` starts Kafka and PostgreSQL, starts the Spark consumer and waits until it is listening, streams the 398 test tweets through Kafka, waits until every prediction is in `results/predictions.csv`, stops the consumer and the containers, and prints the evaluation. A run takes about 30 seconds. Pass `--keep-kafka` to leave Kafka and PostgreSQL running afterwards. To watch the run in the dashboard, start `streamlit run src/dashboard.py` in a second terminal and use `--keep-kafka`, so the dashboard can still read PostgreSQL after the run.
 
-To run the steps by hand instead, use one terminal per long-running step: `docker compose up -d`, then `python src/consumer.py` (wait for `Listening on Kafka topic`), then `python src/producer.py`, then `python src/evaluate.py`, and finally `docker compose down`.
+To run the steps by hand instead, use one terminal per long-running step: `docker compose up -d` (Kafka and PostgreSQL), then `streamlit run src/dashboard.py`, then `python src/consumer.py` (wait for `Listening on Kafka topic`), then `python src/producer.py`, then `python src/evaluate.py`, and finally `docker compose down` (`docker compose down -v` also deletes the PostgreSQL data).
+
+## Storage and dashboard
+
+The consumer writes every prediction to the `predictions` table in PostgreSQL: the text, the human label, the MLlib label, the VADER label and score, the Spark micro-batch id and a timestamp. Each consumer run gets its own `run_id`. The consumer creates or upgrades the table on start-up (`db/init.sql`). If PostgreSQL is not reachable, it keeps running and writes the CSV only.
+
+`src/dashboard.py` reads the table and refreshes every few seconds while the pipeline runs. It shows:
+
+- messages processed, accuracy and macro-F1 for MLlib and VADER, and how often the two agree
+- the latest messages with both predictions
+- cumulative accuracy of both models as messages arrive
+- both confusion matrices
+- throughput: micro-batches, messages per batch, messages per second
+- the distribution of VADER compound scores
+
+Start it with `streamlit run src/dashboard.py` and open http://localhost:8501. A sidebar picks the consumer run (the newest by default).
 
 ## Results
 

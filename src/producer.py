@@ -21,6 +21,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--csv", type=Path, default=DEFAULT_CSV, help="CSV with label,text columns")
     parser.add_argument("--delay", type=float, default=1.0, help="seconds between messages")
+    parser.add_argument("--source", default="sentiment140",
+                        help="source tag stored with each message (shown in the dashboard)")
     args = parser.parse_args()
 
     with open(args.csv, newline="", encoding="utf-8") as f:
@@ -34,7 +36,12 @@ def main():
     print(f"Streaming {len(rows)} tweets from {args.csv.name}")
     for i, row in enumerate(rows, start=1):
         # "label" is the human annotation; the consumer keeps it for evaluation.
-        producer.send(TOPIC, value={"text": row["text"], "label": row["label"]})
+        # Optional brand/stars columns (review data) are passed through for the dashboard.
+        stars = row.get("stars")
+        producer.send(TOPIC, value={
+            "text": row["text"], "label": row["label"], "source": args.source,
+            "brand": row.get("brand") or None, "stars": int(stars) if stars else None,
+        })
         print(f"[{i}/{len(rows)}] ({row['label']}) {row['text'][:80]}")
         time.sleep(args.delay)
 

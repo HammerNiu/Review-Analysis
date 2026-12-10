@@ -37,3 +37,20 @@ services:
         until kafka-topics --bootstrap-server localhost:9092 --list >/dev/null 2>&1; do echo 'waiting for kafka...'; sleep 2; done
         kafka-topics --bootstrap-server localhost:9092 --create --if-not-exists --topic sentiment-topic --partitions 1 --replication-factor 1
         echo 'topic ready'
+
+  # Stores every prediction for the dashboard. db/init.sql creates the table
+  # the first time the container starts (delete the volume to re-run it).
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: reviews
+      POSTGRES_USER: reviews
+      POSTGRES_PASSWORD: reviews
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:
