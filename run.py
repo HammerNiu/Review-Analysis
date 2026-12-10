@@ -82,14 +82,28 @@ def main():
             raise SystemExit("The consumer exited before it was ready; see its output above.")
 
         step(f"Streaming {n_tweets} test tweets into Kafka")
-        subprocess.run([sys.executable, "src/producer.py", "--delay", str(args.delay)],
-                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
-        wait_for(lambda: count_rows(OUT_CSV) >= n_tweets, 300, "all predictions")
+        producer = subprocess.Popen([sys.executable, "src/producer.py", "--delay", str(args.delay)],
+                                    cwd=ROOT, stdout=subprocess.DEVNULL)
+        wait_for(lambda: producer.poll() is not None or consumer.poll() is not None,
+                 n_tweets * args.delay + 120, "the producer")
+        if producer.poll() is None:  # the consumer died first
+            producer.terminate()
+            producer.wait()
+        elif producer.returncode != 0:
+            raise SystemExit(f"The producer failed (exit code {producer.returncode}).")
+        wait_for(lambda: count_rows(OUT_CSV) >= n_tweets or consumer.poll() is not None,
+                 300, "all predictions")
+        if count_rows(OUT_CSV) < n_tweets:
+            raise SystemExit(f"The consumer exited after {count_rows(OUT_CSV)} of {n_tweets} "
+                             "predictions; see its output above.")
         print(f"   {count_rows(OUT_CSV)} predictions written to {OUT_CSV.relative_to(ROOT)}")
     finally:
         if consumer and consumer.poll() is None:
             consumer.terminate()
-            consumer.wait(timeout=30)
+            try:
+                consumer.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                consumer.kill()
         if not args.keep_kafka:
             step("Stopping Kafka")
             compose("down", capture=True)
